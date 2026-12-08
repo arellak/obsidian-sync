@@ -39,11 +39,24 @@ export function runGc(
          )`,
       now - config.historyRetentionMs,
     );
+    // Content stored in chunks goes first: its chunks only become
+    // unreferenced once it is gone. It has no file of its own on disk.
+    db.run(
+      `DELETE FROM blobs
+       WHERE chunks > 0 AND created_at < ?
+         AND NOT EXISTS (
+           SELECT 1 FROM versions v WHERE v.vault_id = blobs.vault_id AND v.hash = blobs.hash
+         )`,
+      now - orphanGraceMs,
+    );
     const unreferenced = db.all<{ vault_id: string; hash: string }>(
       `SELECT b.vault_id, b.hash FROM blobs b
-       WHERE b.created_at < ?
+       WHERE b.chunks = 0 AND b.created_at < ?
          AND NOT EXISTS (
            SELECT 1 FROM versions v WHERE v.vault_id = b.vault_id AND v.hash = b.hash
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM blob_chunks c WHERE c.vault_id = b.vault_id AND c.chunk_hash = b.hash
          )`,
       now - orphanGraceMs,
     );

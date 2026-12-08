@@ -12,8 +12,20 @@ export interface PluginData {
   tokenFallback: string;
   vaultId: string;
   vaultName: string;
+  /**
+   * Fingerprint of the key of the linked vault when it is end-to-end
+   * encrypted, otherwise "". This device's own record: once set, nothing is
+   * sent to that vault unencrypted, whatever the server claims.
+   */
+  vaultKeyId: string;
+  /** Name under which the vault key is kept in Obsidian's secret storage. */
+  keySecretId: string;
+  /** Only used on Obsidian versions without secret storage (before 1.11.4). */
+  keyFallback: string;
   /** The server's per-file limit, learned at sign-in. */
   maxFileSize: number;
+  /** Optional abilities of the server ("chunks", "encryption"), learned at sign-in. */
+  serverFeatures: string[];
   autoSync: boolean;
   intervalMinutes: number;
   syncConfigDir: boolean;
@@ -30,13 +42,20 @@ export const DEFAULT_DATA: PluginData = {
   tokenFallback: "",
   vaultId: "",
   vaultName: "",
+  vaultKeyId: "",
+  keySecretId: "",
+  keyFallback: "",
   maxFileSize: 100 * 1024 * 1024,
+  serverFeatures: [],
   autoSync: true,
   intervalMinutes: 5,
   syncConfigDir: false,
   mergeConflicts: true,
   ignorePatterns: "",
 };
+
+/** Shortest passphrase accepted for a new encrypted vault. */
+export const MIN_PASSPHRASE_LENGTH = 12;
 
 export function defaultDeviceName(): string {
   if (Platform.isIosApp) return Platform.isPhone ? "iPhone" : "iPad";

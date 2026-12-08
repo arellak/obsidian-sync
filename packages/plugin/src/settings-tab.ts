@@ -1,8 +1,8 @@
 import { Notice, PluginSettingTab, Setting, type App } from "obsidian";
 import type { DeviceInfo, VaultInfo } from "@vault-sync/shared";
 import type VaultSyncPlugin from "./main.ts";
-import { ConfirmModal, DetailsModal, LoginModal, destructive } from "./modals.ts";
-import { formatBytes, formatTime } from "./settings.ts";
+import { ConfirmModal, DetailsModal, LoginModal, PassphraseModal, destructive } from "./modals.ts";
+import { MIN_PASSPHRASE_LENGTH, formatBytes, formatTime } from "./settings.ts";
 
 const NEW_VAULT = "__new__";
 
@@ -81,32 +81,14 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 
     const setting = new Setting(containerEl)
       .setName("Vault on the server")
-      .setDesc(plugin.isReady ? `Syncing with "${plugin.data.vaultName}".` : "Loading your vaults…");
-    const newVault = new Setting(containerEl)
-      .setName("Name of the new vault")
-      .setDesc("Creates an empty vault on the server and syncs this vault into it.");
-    newVault.settingEl.hide();
-
-    let newName = this.app.vault.getName();
-    newVault
-      .addText((text) => text.setValue(newName).onChange((value) => (newName = value)))
-      .addButton((button) =>
-        button
-          .setButtonText("Create and sync")
-          .setCta()
-          .onClick(async () => {
-            button.setDisabled(true);
-            try {
-              const vault = await plugin.api.createVault(newName.trim());
-              await plugin.linkVault(vault.id, vault.name);
-              new Notice(`Vault Sync: now syncing with "${vault.name}".`);
-              this.display();
-            } catch (err) {
-              new Notice(`Vault Sync: ${errorText(err)}`);
-              button.setDisabled(false);
-            }
-          }),
+      .setDesc(
+        plugin.isReady
+          ? `Syncing with "${plugin.data.vaultName}"${plugin.isEncrypted ? ", end-to-end encrypted" : ""}.`
+          : "Loading your vaults…",
       );
+    const newVault = containerEl.createDiv();
+    newVault.hide();
+    this.renderNewVault(newVault);
 
     void plugin.api.listVaults().then(
       (vaults) => {
@@ -121,13 +103,95 @@ export class VaultSyncSettingTab extends PluginSettingTab {
     );
   }
 
-  private renderVaultChoice(setting: Setting, newVault: Setting, vaults: VaultInfo[]): void {
+  /** The form for creating a vault on the server, optionally end-to-end encrypted. */
+  private renderNewVault(containerEl: HTMLElement): void {
+    const { plugin } = this;
+    let name = this.app.vault.getName();
+    let encrypt = false;
+    let passphrase = "";
+    let repeat = "";
+
+    new Setting(containerEl)
+      .setName("Name of the new vault")
+      .setDesc("Creates an empty vault on the server and syncs this vault into it.")
+      .addText((text) => text.setValue(name).onChange((value) => (name = value)));
+
+    const secrets = containerEl.createDiv();
+    secrets.hide();
+    if (plugin.hasFeature("encryption")) {
+      new Setting(containerEl)
+        .setName("End-to-end encryption")
+        .setDesc(
+          "Files and their names are encrypted on your devices before they are sent. The server, and anyone with access to it or its backups, cannot read them. This can only be chosen now, not switched on or off for the vault later.",
+        )
+        .addToggle((toggle) =>
+          toggle.setValue(encrypt).onChange((value) => {
+            encrypt = value;
+            secrets.toggle(value);
+          }),
+        );
+      containerEl.appendChild(secrets);
+      new Setting(secrets)
+        .setName("Encryption passphrase")
+        .setDesc(
+          `At least ${MIN_PASSPHRASE_LENGTH} characters; a few random words work well. Do not reuse your account password: the server sees that one. ` +
+            "Every device asks for the passphrase once. It cannot be reset: if it is lost, a new device cannot read the vault.",
+        )
+        .addText((text) => {
+          text.inputEl.type = "password";
+          text.inputEl.autocomplete = "new-password";
+          text.onChange((value) => (passphrase = value));
+        });
+      new Setting(secrets).setName("Repeat the passphrase").addText((text) => {
+        text.inputEl.type = "password";
+        text.inputEl.autocomplete = "new-password";
+        text.onChange((value) => (repeat = value));
+      });
+    }
+
+    new Setting(containerEl).addButton((button) =>
+      button
+        .setButtonText("Create and sync")
+        .setCta()
+        .onClick(async () => {
+          if (encrypt && passphrase.length < MIN_PASSPHRASE_LENGTH) {
+            new Notice(`Vault Sync: the passphrase must be at least ${MIN_PASSPHRASE_LENGTH} characters long.`);
+            return;
+          }
+          if (encrypt && passphrase !== repeat) {
+            new Notice("Vault Sync: the two passphrases are not the same.");
+            return;
+          }
+          button.setDisabled(true);
+          try {
+            const vault = await plugin.createVault(name.trim(), encrypt ? passphrase : null);
+            new Notice(`Vault Sync: now syncing with "${vault.name}"${encrypt ? ", end-to-end encrypted" : ""}.`);
+            this.display();
+          } catch (err) {
+            new Notice(`Vault Sync: ${errorText(err)}`);
+            button.setDisabled(false);
+          }
+        }),
+    );
+  }
+
+  private renderVaultChoice(setting: Setting, newVault: HTMLElement, vaults: VaultInfo[]): void {
     const { plugin } = this;
     const current = plugin.data.vaultId;
     const known = vaults.some((vault) => vault.id === current);
 
     if (current && !known) {
       setting.setDesc(`The vault "${plugin.data.vaultName}" no longer exists on the server. Choose another one.`);
+    } else if (current && plugin.locked) {
+      // Encrypted, but this device has no key for it (new secret storage, restored settings, ...).
+      const vault = vaults.find((candidate) => candidate.id === current)!;
+      setting.setDesc(`"${vault.name}" is end-to-end encrypted. Enter its passphrase to sync it on this device.`);
+      setting.addButton((button) =>
+        button
+          .setButtonText("Enter passphrase")
+          .setCta()
+          .onClick(() => new PassphraseModal(this.app, plugin, vault, () => this.display()).open()),
+      );
     } else if (!current) {
       setting.setDesc(
         vaults.length === 0
@@ -139,20 +203,42 @@ export class VaultSyncSettingTab extends PluginSettingTab {
     setting.addDropdown((dropdown) => {
       dropdown.addOption("", "Choose…");
       for (const vault of vaults) {
-        dropdown.addOption(vault.id, `${vault.name} (${vault.fileCount} files, ${formatBytes(vault.totalSize)})`);
+        const details = `${vault.fileCount} files, ${formatBytes(vault.totalSize)}${vault.encryption ? ", encrypted" : ""}`;
+        dropdown.addOption(vault.id, `${vault.name} (${details})`);
       }
       dropdown.addOption(NEW_VAULT, "Create a new vault…");
       dropdown.setValue(known ? current : "");
       dropdown.onChange((value) => {
-        newVault.settingEl.toggle(value === NEW_VAULT);
+        newVault.toggle(value === NEW_VAULT);
         if (value === NEW_VAULT || value === "" || value === plugin.data.vaultId) return;
         const vault = vaults.find((candidate) => candidate.id === value);
         if (!vault) return;
 
-        const link = async () => {
-          await plugin.linkVault(vault.id, vault.name);
+        const reset = () => {
+          if (plugin.data.vaultId !== vault.id) dropdown.setValue(known ? current : "");
+        };
+        const linked = () => {
           new Notice(`Vault Sync: now syncing with "${vault.name}".`);
           this.display();
+        };
+        const link = async () => {
+          if (vault.encryption) {
+            const modal = new PassphraseModal(this.app, plugin, vault, linked);
+            const close = modal.onClose.bind(modal);
+            modal.onClose = () => {
+              close();
+              reset();
+            };
+            modal.open();
+            return;
+          }
+          try {
+            await plugin.openVault(vault);
+            linked();
+          } catch (err) {
+            new Notice(`Vault Sync: ${errorText(err)}`);
+            reset();
+          }
         };
         const localFiles = this.app.vault.getFiles().length;
         if (vault.fileCount > 0 && localFiles > 0) {
@@ -170,9 +256,7 @@ export class VaultSyncSettingTab extends PluginSettingTab {
             },
             () => void link(),
           );
-          modal.onClose = () => {
-            if (plugin.data.vaultId !== vault.id) dropdown.setValue(known ? current : "");
-          };
+          modal.onClose = reset;
           modal.open();
         } else {
           void link();

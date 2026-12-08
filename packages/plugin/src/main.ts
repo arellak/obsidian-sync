@@ -1,11 +1,15 @@
 import { Notice, Plugin, TFile, type SecretStorage, type TAbstractFile } from "obsidian";
+import type { FileVersion, VaultInfo } from "@vault-sync/shared";
 import { DetailsModal, HistoryModal, LoginModal, MassDeleteModal, type LoginInput } from "./modals.ts";
 import { FileStateStore, ObsidianFs, isHiddenPath } from "./obsidian-fs.ts";
 import { obsidianHttp } from "./obsidian-http.ts";
 import { VaultSyncSettingTab } from "./settings-tab.ts";
-import { DEFAULT_DATA, formatTime, type PluginData } from "./settings.ts";
+import { DEFAULT_DATA, MIN_PASSPHRASE_LENGTH, formatTime, type PluginData } from "./settings.ts";
 import { ApiClient, ApiError, NetworkError, eventsUrl, normalizeServerUrl } from "./sync/api.ts";
+import { plainCodec, type VaultCodec } from "./sync/codec.ts";
+import { createCipher, createVaultKey, fromBase64Url, toBase64Url, unlockVaultKey } from "./sync/crypto.ts";
 import { SyncAbortedError, SyncEngine, type SyncOptions, type SyncResult } from "./sync/engine.ts";
+import { sha256Hex } from "./sync/hash.ts";
 import { createIgnore, parseIgnorePatterns } from "./sync/ignore.ts";
 import { LiveConnection } from "./sync/live.ts";
 
@@ -32,6 +36,10 @@ export default class VaultSyncPlugin extends Plugin {
   status: SyncStatus = { kind: "setup" };
   lastResult: SyncResult | null = null;
   lastSyncAt: number | null = null;
+  /** Translates content and paths to what the server stores: as they are, or encrypted. */
+  codec: VaultCodec = plainCodec;
+  /** The linked vault is encrypted and this device does not have its key (any more). */
+  locked = false;
   /** Lets the settings screen refresh when the status changes. */
   onStatusChange: (() => void) | null = null;
 
@@ -55,8 +63,14 @@ export default class VaultSyncPlugin extends Plugin {
   override async onload(): Promise<void> {
     this.data = { ...DEFAULT_DATA, ...((await this.loadData()) as Partial<PluginData> | null) };
     this.token = this.readToken();
+    await this.loadVaultKey();
 
-    this.api = new ApiClient(obsidianHttp, () => this.data.serverUrl, () => this.token);
+    this.api = new ApiClient(
+      obsidianHttp,
+      () => this.data.serverUrl,
+      () => this.token,
+      (vaultId) => (vaultId === this.data.vaultId && this.data.vaultKeyId ? this.data.vaultKeyId : null),
+    );
     this.fs = new ObsidianFs(this.app, {
       syncConfigDir: () => this.data.syncConfigDir,
       isIgnored: (path) => this.ignore(path),
@@ -131,7 +145,7 @@ export default class VaultSyncPlugin extends Plugin {
       if (this.intervalId !== null) window.clearInterval(this.intervalId);
     });
     this.reconfigure();
-    if (this.isReady) void this.refreshServerInfo();
+    if (this.isSignedIn) void this.refreshServerInfo();
   }
 
   // ---------------------------------------------------------------- settings
@@ -144,9 +158,18 @@ export default class VaultSyncPlugin extends Plugin {
     return this.token !== null && this.data.serverUrl !== "";
   }
 
-  /** Signed in and linked to a vault on the server. */
+  /** Signed in and linked to a vault on the server (with its key, if it is encrypted). */
   get isReady(): boolean {
-    return this.isSignedIn && this.data.vaultId !== "";
+    return this.isSignedIn && this.data.vaultId !== "" && !this.locked;
+  }
+
+  /** The linked vault is end-to-end encrypted. */
+  get isEncrypted(): boolean {
+    return this.data.vaultId !== "" && this.data.vaultKeyId !== "";
+  }
+
+  hasFeature(feature: "chunks" | "encryption"): boolean {
+    return this.data.serverFeatures.includes(feature);
   }
 
   async saveSettings(): Promise<void> {
@@ -184,6 +207,8 @@ export default class VaultSyncPlugin extends Plugin {
       isIgnored: (path) => this.ignore(path),
       maxFileSize: this.data.maxFileSize,
       mergeText: this.data.mergeConflicts,
+      codec: this.codec,
+      chunks: this.hasFeature("chunks"),
       onProgress: (progress) => {
         if (!this.running) return;
         const detail =
@@ -240,35 +265,80 @@ export default class VaultSyncPlugin extends Plugin {
     return storage && typeof storage.setSecret === "function" && typeof storage.getSecret === "function" ? storage : null;
   }
 
-  private readToken(): string | null {
-    if (this.data.tokenSecretId && this.secrets) {
+  private readSecret(secretId: string, fallback: string): string | null {
+    if (secretId && this.secrets) {
       try {
-        const secret = this.secrets.getSecret(this.data.tokenSecretId);
+        const secret = this.secrets.getSecret(secretId);
         if (secret) return secret;
       } catch {
         // Fall through to the fallback.
       }
     }
-    return this.data.tokenFallback || null;
+    return fallback || null;
+  }
+
+  /**
+   * Keeps a secret in Obsidian's secret storage, or returns it as the value
+   * to keep in the plugin's data when there is no such storage. `secretId`
+   * is the name used so far ("" for none yet).
+   */
+  private writeSecret(kind: "token" | "key", secretId: string, value: string | null): { secretId: string; fallback: string } {
+    // Nothing stored and nothing to store.
+    if (value === null && !secretId) return { secretId, fallback: "" };
+    if (this.secrets) {
+      try {
+        if (!secretId) {
+          const random = Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, "0"));
+          secretId = `vault-sync-${kind}-${random.join("")}`;
+        }
+        this.secrets.setSecret(secretId, value ?? "");
+        return { secretId, fallback: "" };
+      } catch (err) {
+        console.warn(`Vault Sync: secret storage unavailable, keeping the ${kind} in plugin data`, err);
+      }
+    }
+    return { secretId, fallback: value ?? "" };
+  }
+
+  private readToken(): string | null {
+    return this.readSecret(this.data.tokenSecretId, this.data.tokenFallback);
   }
 
   private async storeToken(token: string | null): Promise<void> {
     this.token = token;
-    let stored = false;
-    if (this.secrets) {
-      try {
-        if (!this.data.tokenSecretId) {
-          const random = Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, "0"));
-          this.data.tokenSecretId = `vault-sync-token-${random.join("")}`;
-        }
-        this.secrets.setSecret(this.data.tokenSecretId, token ?? "");
-        stored = true;
-      } catch (err) {
-        console.warn("Vault Sync: secret storage unavailable, keeping the token in plugin data", err);
-      }
-    }
-    this.data.tokenFallback = stored ? "" : (token ?? "");
+    const stored = this.writeSecret("token", this.data.tokenSecretId, token);
+    this.data.tokenSecretId = stored.secretId;
+    this.data.tokenFallback = stored.fallback;
     await this.saveSettings();
+  }
+
+  /** Sets up the cipher of an encrypted vault from the key kept on this device. */
+  private async loadVaultKey(): Promise<void> {
+    this.codec = plainCodec;
+    this.locked = false;
+    if (!this.isEncrypted) return;
+    try {
+      const stored = this.readSecret(this.data.keySecretId, this.data.keyFallback);
+      if (!stored) throw new Error("no key stored");
+      const codec = await createCipher(fromBase64Url(stored));
+      if (codec.keyId !== this.data.vaultKeyId) throw new Error("stored key belongs to another vault");
+      this.codec = codec;
+    } catch (err) {
+      // Without the key nothing can be synced, and nothing may be sent unencrypted either.
+      console.warn("Vault Sync: the vault key is not available on this device", err);
+      this.locked = true;
+    }
+  }
+
+  /** Remembers the key of the linked vault (null: the vault is not encrypted). Does not save the settings. */
+  private async setVaultKey(key: Uint8Array | null): Promise<void> {
+    const codec = key ? await createCipher(key) : plainCodec;
+    const stored = this.writeSecret("key", this.data.keySecretId, key ? toBase64Url(key) : null);
+    this.data.keySecretId = stored.secretId;
+    this.data.keyFallback = stored.fallback;
+    this.data.vaultKeyId = codec.keyId ?? "";
+    this.codec = codec;
+    this.locked = false;
   }
 
   /** Verifies the server, signs in (or creates the account) and remembers the device token. */
@@ -285,12 +355,14 @@ export default class VaultSyncPlugin extends Plugin {
     if (!sameAccount) {
       this.data.vaultId = "";
       this.data.vaultName = "";
+      await this.setVaultKey(null);
     }
     this.data.serverUrl = serverUrl;
     this.data.username = session.user.username;
     this.data.deviceId = session.device.id;
     this.data.deviceName = session.device.name;
     this.data.maxFileSize = info.maxFileSize;
+    this.data.serverFeatures = info.features ?? [];
     this.failures = 0;
     await this.storeToken(session.token);
     this.reconfigure();
@@ -307,20 +379,78 @@ export default class VaultSyncPlugin extends Plugin {
     this.reconfigure();
   }
 
-  /** Connects this local vault to a vault on the server. */
-  async linkVault(vaultId: string, vaultName: string): Promise<void> {
+  /**
+   * Connects this local vault to a vault on the server. `key` is the vault
+   * key of an end-to-end encrypted vault; without one the vault is synced as
+   * it is.
+   */
+  async linkVault(vaultId: string, vaultName: string, key: Uint8Array | null = null): Promise<void> {
+    this.engine?.abort();
     if (vaultId !== this.data.vaultId) await this.store.clear();
     this.data.vaultId = vaultId;
     this.data.vaultName = vaultName;
+    await this.setVaultKey(key);
     this.massDeletePrompted = false;
     await this.applySettings();
+  }
+
+  /**
+   * Creates a vault on the server and links this one to it. With a
+   * passphrase the vault is end-to-end encrypted: the server stores only
+   * what it cannot read. That is decided here, once, and cannot be changed
+   * for the vault later.
+   */
+  async createVault(name: string, passphrase: string | null = null): Promise<VaultInfo> {
+    if (passphrase === null) {
+      const vault = await this.api.createVault(name);
+      await this.linkVault(vault.id, vault.name);
+      return vault;
+    }
+    if (!this.hasFeature("encryption")) {
+      throw new Error("This server is too old for end-to-end encryption. Update the server first.");
+    }
+    if (passphrase.length < MIN_PASSPHRASE_LENGTH) {
+      throw new Error(`The passphrase must be at least ${MIN_PASSPHRASE_LENGTH} characters long`);
+    }
+    const { key, encryption } = await createVaultKey(passphrase);
+    const vault = await this.api.createVault(name, encryption);
+    await this.linkVault(vault.id, vault.name, key);
+    return vault;
+  }
+
+  /**
+   * Links this local vault to an existing vault on the server. An encrypted
+   * vault needs its passphrase, once per device.
+   */
+  async openVault(vault: VaultInfo, passphrase = ""): Promise<void> {
+    const key = vault.encryption ? await unlockVaultKey(passphrase, vault.encryption) : null;
+    if (!key && vault.id === this.data.vaultId && this.isEncrypted) {
+      // This device knows the vault as encrypted. A server that now says otherwise does not get plain files.
+      throw new Error("The server no longer reports this vault as encrypted. Not syncing with it.");
+    }
+    await this.linkVault(vault.id, vault.name, key);
+  }
+
+  /** Versions of a file kept on the server, newest first. */
+  async fileHistory(path: string): Promise<FileVersion[]> {
+    const stored = await this.codec.encodePath(path.normalize("NFC"));
+    return (await this.api.history(this.data.vaultId, stored)).versions;
+  }
+
+  /** The content of one stored version, verified and readable. */
+  async fetchVersion(hash: string): Promise<ArrayBuffer> {
+    const data = await this.api.downloadBlob(this.data.vaultId, hash);
+    if ((await sha256Hex(data)) !== hash) throw new Error("the download failed its integrity check");
+    return this.codec.decode(data);
   }
 
   private async refreshServerInfo(): Promise<void> {
     try {
       const info = await this.api.info();
-      if (info.maxFileSize !== this.data.maxFileSize) {
+      const features = info.features ?? [];
+      if (info.maxFileSize !== this.data.maxFileSize || features.join() !== this.data.serverFeatures.join()) {
         this.data.maxFileSize = info.maxFileSize;
+        this.data.serverFeatures = features;
         await this.applySettings();
       }
     } catch {
@@ -475,7 +605,9 @@ export default class VaultSyncPlugin extends Plugin {
     const status = this.status;
     switch (status.kind) {
       case "setup":
-        return this.isSignedIn ? "Choose a vault in the plugin settings" : "Not signed in";
+        if (!this.isSignedIn) return "Not signed in";
+        if (this.locked) return "Enter this vault's passphrase in the plugin settings";
+        return "Choose a vault in the plugin settings";
       case "syncing":
         return `Syncing (${status.detail})`;
       case "offline":

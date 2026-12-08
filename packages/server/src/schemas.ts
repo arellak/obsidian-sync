@@ -1,9 +1,13 @@
 import { z } from "zod";
 import {
+  BASE64URL_PATTERN,
   HASH_PATTERN,
+  KEY_ID_PATTERN,
   MAX_BLOB_CHECK,
+  MAX_BLOB_CHUNKS,
   MAX_CHANGES_PAGE,
   MAX_COMMIT_CHANGES,
+  MIN_KDF_ITERATIONS,
   validateVaultPath,
 } from "@vault-sync/shared";
 
@@ -48,7 +52,26 @@ export const changePasswordSchema = z.strictObject({
   newPassword: newPasswordSchema,
 });
 
-export const createVaultSchema = z.strictObject({ name: vaultNameSchema });
+const base64url = (min: number, max: number) => z.string().min(min).max(max).regex(BASE64URL_PATTERN, "must be base64url");
+
+export const keyIdSchema = z.string().regex(KEY_ID_PATTERN, "must be a key id");
+
+/** The server only stores this for the vault's devices; it cannot use it. See `VaultEncryption`. */
+export const vaultEncryptionSchema = z.strictObject({
+  version: z.literal(1),
+  kdf: z.strictObject({
+    name: z.literal("PBKDF2-SHA256"),
+    iterations: z.number().int().min(MIN_KDF_ITERATIONS).max(100_000_000),
+    salt: base64url(22, 86),
+  }),
+  wrappedKey: base64url(40, 200),
+  keyId: keyIdSchema,
+});
+
+export const createVaultSchema = z.strictObject({
+  name: vaultNameSchema,
+  encryption: vaultEncryptionSchema.optional(),
+});
 
 export const idSchema = z.uuid();
 export const vaultParamsSchema = z.object({ vaultId: idSchema });
@@ -76,6 +99,7 @@ export const commitSchema = z.strictObject({
           hash: hashSchema,
           mtime: mtimeSchema,
           baseSeq: seqSchema,
+          pathKey: hashSchema.optional(),
         }),
         z.strictObject({
           op: z.literal("delete"),
@@ -90,6 +114,10 @@ export const commitSchema = z.strictObject({
 
 export const blobCheckSchema = z.strictObject({
   hashes: z.array(hashSchema).max(MAX_BLOB_CHECK),
+});
+
+export const assembleSchema = z.strictObject({
+  chunks: z.array(hashSchema).min(1).max(MAX_BLOB_CHUNKS),
 });
 
 export const changesQuerySchema = z.object({

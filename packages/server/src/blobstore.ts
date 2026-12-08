@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream, mkdirSync, readdirSync, rmSync, type ReadStream } from "node:fs";
-import { mkdir, rename, rm } from "node:fs/promises";
+import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { Transform, type Readable } from "node:stream";
+import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { HttpError } from "./errors.ts";
 
@@ -64,8 +64,33 @@ export class BlobStore {
     }
   }
 
+  /** Stores content that is already in memory and whose hash the caller computed from it. */
+  async writeBuffer(vaultId: string, hash: string, data: Uint8Array): Promise<void> {
+    const tmpPath = join(this.tmpDir, randomUUID());
+    try {
+      await writeFile(tmpPath, data, { flag: "wx", flush: true });
+      const finalPath = this.pathFor(vaultId, hash);
+      await mkdir(dirname(finalPath), { recursive: true });
+      await rename(tmpPath, finalPath);
+    } catch (err) {
+      await rm(tmpPath, { force: true });
+      throw err;
+    }
+  }
+
   read(vaultId: string, hash: string): ReadStream {
     return createReadStream(this.pathFor(vaultId, hash));
+  }
+
+  /** The given blobs one after the other, as a single stream. */
+  readAll(vaultId: string, hashes: string[]): Readable {
+    const store = this;
+    return Readable.from(
+      (async function* () {
+        for (const hash of hashes) yield* store.read(vaultId, hash);
+      })(),
+      { objectMode: false },
+    );
   }
 
   /** Synchronous on purpose: garbage collection must not interleave with uploads. */

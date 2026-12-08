@@ -277,6 +277,141 @@ describe("plugin", () => {
     expect(laptop.app.vault.text("a.md")).toBe("a");
   });
 
+  it("creates an end-to-end encrypted vault and unlocks it on a second device with the passphrase", async () => {
+    const passphrase = "four random words here";
+    const laptop = await install("Notes");
+    laptop.plugin.data.autoSync = false;
+    await signIn(laptop.plugin, "laptop", true);
+    expect(laptop.plugin.hasFeature("encryption")).toBe(true);
+    await expect(laptop.plugin.createVault("Short", "too short")).rejects.toThrow("at least 12 characters");
+
+    const created = await laptop.plugin.createVault("Notes", passphrase);
+    expect(created.encryption).toMatchObject({ version: 1 });
+    expect(laptop.plugin.isEncrypted).toBe(true);
+    expect(laptop.plugin.isReady).toBe(true);
+    laptop.app.vault.userWrite("Diary/Monday.md", "dear diary");
+    await laptop.plugin.runSync();
+    expect(laptop.plugin.lastResult).toMatchObject({ uploaded: 1, errors: [], skipped: [] });
+
+    const phone = await install("Notes");
+    phone.plugin.data.autoSync = false;
+    await signIn(phone.plugin, "phone");
+    const [vault] = await phone.plugin.api.listVaults();
+    expect(vault!.encryption).not.toBeNull();
+    await expect(phone.plugin.openVault(vault!, "not the passphrase")).rejects.toThrow("not the passphrase of this vault");
+    await expect(phone.plugin.openVault(vault!)).rejects.toThrow("not the passphrase of this vault");
+    expect(phone.plugin.isReady).toBe(false);
+
+    await phone.plugin.openVault(vault!, passphrase);
+    await phone.plugin.runSync();
+    expect(phone.plugin.lastResult).toMatchObject({ downloaded: 1, errors: [] });
+    expect(phone.app.vault.text("Diary/Monday.md")).toBe("dear diary");
+
+    phone.app.vault.userWrite("Diary/Monday.md", "dear diary, hello from the phone");
+    await phone.plugin.runSync();
+    await laptop.plugin.runSync();
+    expect(laptop.app.vault.text("Diary/Monday.md")).toBe("dear diary, hello from the phone");
+
+    // History works through the encryption.
+    const versions = await laptop.plugin.fileHistory("Diary/Monday.md");
+    expect(versions).toHaveLength(2);
+    const first = await laptop.plugin.fetchVersion(versions[1]!.hash!);
+    expect(new TextDecoder().decode(first)).toBe("dear diary");
+
+    // The server holds neither the note nor its name.
+    const raw = await laptop.plugin.api.changes(created.id, 0);
+    expect(raw.entries).toHaveLength(1);
+    expect(raw.entries[0]!.path).not.toContain("Monday");
+    const blob = await laptop.plugin.api.downloadBlob(created.id, raw.entries[0]!.hash!);
+    expect(new TextDecoder().decode(blob)).not.toContain("diary");
+  });
+
+  it("keeps the vault key and the passphrase out of the vault, and the key across restarts", async () => {
+    const passphrase = "four random words here";
+    const first = await install("Notes");
+    first.plugin.data.autoSync = false;
+    await signIn(first.plugin, "laptop", true);
+    await first.plugin.createVault("Notes", passphrase);
+    first.app.vault.userWrite("a.md", "a");
+    await first.plugin.runSync();
+
+    expect(first.app.secrets.size).toBe(2); // device token and vault key
+    for (const path of first.app.vault.paths()) {
+      const text = first.app.vault.text(path)!;
+      expect(text).not.toContain(passphrase);
+      for (const secret of first.app.secrets.values()) expect(text).not.toContain(secret);
+    }
+    (first.plugin as unknown as { unload(): void }).unload();
+
+    const second = await install("Notes", first.app);
+    expect(second.plugin.isReady).toBe(true);
+    expect(second.plugin.isEncrypted).toBe(true);
+    first.app.vault.userWrite("b.md", "b");
+    await second.plugin.runSync();
+    expect(second.plugin.lastResult).toMatchObject({ uploaded: 1, downloaded: 0, errors: [] });
+  });
+
+  it("stops and asks for the passphrase when the key is gone from the device", async () => {
+    const passphrase = "four random words here";
+    const first = await install("Notes");
+    first.plugin.data.autoSync = false;
+    await signIn(first.plugin, "laptop", true);
+    const created = await first.plugin.createVault("Notes", passphrase);
+    first.app.vault.userWrite("a.md", "a");
+    await first.plugin.runSync();
+    (first.plugin as unknown as { unload(): void }).unload();
+
+    // The secret storage lost the key (a new system keychain, restored settings, ...).
+    first.app.secrets.set(first.plugin.data.keySecretId, "");
+    const second = await install("Notes", first.app);
+    expect(second.plugin.locked).toBe(true);
+    expect(second.plugin.isReady).toBe(false);
+    expect(second.plugin.describeStatus()).toContain("passphrase");
+    first.app.vault.userWrite("b.md", "must not leave the device unencrypted");
+    await second.plugin.runSync({ manual: true });
+    expect(second.plugin.lastResult).toBeNull();
+
+    const [vault] = await second.plugin.api.listVaults();
+    // A server that suddenly calls the vault unencrypted is not believed.
+    await expect(second.plugin.openVault({ ...vault!, encryption: null })).rejects.toThrow("no longer reports this vault as encrypted");
+    await second.plugin.openVault(vault!, passphrase);
+    expect(second.plugin.locked).toBe(false);
+    await second.plugin.runSync();
+    // Same vault, same key: the device carries on where it left off.
+    expect(second.plugin.lastResult).toMatchObject({ uploaded: 1, downloaded: 0, errors: [] });
+    const raw = await second.plugin.api.changes(created.id, 0);
+    expect(raw.entries).toHaveLength(2);
+  });
+
+  it("moves an existing vault into a new encrypted one", async () => {
+    const { laptop, phone } = await pair();
+    laptop.app.vault.userWrite("a.md", "already synced, unencrypted");
+    await laptop.plugin.runSync();
+    await phone.plugin.runSync();
+    const plainId = laptop.plugin.data.vaultId;
+
+    // The first device creates an encrypted vault; its files go up again, encrypted this time.
+    const encrypted = await laptop.plugin.createVault("Notes (encrypted)", "four random words here");
+    await laptop.plugin.runSync();
+    expect(laptop.plugin.lastResult).toMatchObject({ uploaded: 1, deletedLocal: 0, deletedRemote: 0, errors: [] });
+
+    // The second device switches over and finds its files already there.
+    const vaults = await phone.plugin.api.listVaults();
+    await phone.plugin.openVault(vaults.find((vault) => vault.id === encrypted.id)!, "four random words here");
+    await phone.plugin.runSync();
+    expect(phone.plugin.lastResult).toMatchObject({ uploaded: 0, downloaded: 0, conflicts: [], errors: [] });
+    expect(phone.app.vault.text("a.md")).toBe("already synced, unencrypted");
+
+    // The old vault is untouched until it is deleted on the server.
+    const old = await laptop.plugin.api.changes(plainId, 0);
+    expect(old.entries.map((entry) => entry.path)).toEqual(["a.md"]);
+    // Going back to a plain vault drops the key.
+    await phone.plugin.openVault(vaults.find((vault) => vault.id === plainId)!);
+    expect(phone.plugin.isEncrypted).toBe(false);
+    await phone.plugin.runSync();
+    expect(phone.plugin.lastResult).toMatchObject({ uploaded: 0, downloaded: 0, errors: [] });
+  });
+
   it("syncs on its own: a change on one device shows up on the other", async () => {
     const { laptop, phone } = await pair();
     for (const side of [laptop, phone]) {

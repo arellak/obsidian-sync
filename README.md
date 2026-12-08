@@ -20,6 +20,12 @@ yourself. Two parts:
   merged; real conflicts keep both versions side by side.
 - **Version history.** Replaced and deleted files stay restorable for 30 days
   (configurable).
+- **Optional end-to-end encryption.** Chosen per vault when it is created.
+  Files and their names are encrypted on your devices; the server stores
+  only what it cannot read. See [End-to-end encryption](#end-to-end-encryption).
+- **Only changes travel.** After an edit to a larger file, only the part that
+  changed is uploaded, downloaded and stored, in plain and encrypted vaults
+  alike.
 - **Optional sync of settings, themes and plugins** (the `.obsidian` folder).
 
 ## Quick start
@@ -74,8 +80,11 @@ In the plugin's settings:
 
 1. **Sign in** with the server address, username and password, and give the
    device a name.
-2. Under **Vault**, choose **Create a new vault…** on the first device. On
-   every further device, sign in and pick that same vault from the list.
+2. Under **Vault**, choose **Create a new vault…** on the first device. Turn
+   on **End-to-end encryption** there if you want it and pick a passphrase;
+   this cannot be changed for the vault afterwards. On every further device,
+   sign in and pick that same vault from the list (an encrypted vault asks
+   for its passphrase once per device).
 
 That is all. The status bar shows the sync state; click it for details.
 Commands: *Sync now*, *Show sync status*, *Show version history of the current
@@ -123,20 +132,99 @@ style rules).
 - File paths are restricted to safe vault-relative paths (no `..`, absolute
   paths, backslashes or control characters). The plugin applies the same rules
   to what it receives, so a compromised server cannot write outside the vault.
-- Content is addressed by SHA-256. The server verifies every upload against
-  its declared hash, the plugin verifies every download.
+- Content is addressed by SHA-256 (in an encrypted vault: of the encrypted
+  content). The server verifies every upload against its declared hash, the
+  plugin verifies every download.
 - A change is only accepted if the device has seen the latest version of that
   file, so two devices can never overwrite each other unnoticed.
 - Limits apply to file size, per-account storage, request size and batch size.
 
 **What this does not do**
 
-- **No end-to-end encryption.** Notes are stored readable on the server.
-  Whoever controls the server (or its backups) can read them. Run it on a
-  machine and disk you trust.
+- **Vaults are not encrypted unless you choose it.** In a vault created
+  without end-to-end encryption, notes are stored readable on the server.
+  Whoever controls the server (or its backups) can read them.
 - **It does not provide HTTPS itself.** Put it behind a TLS-terminating proxy
   or a private network. The plugin warns when you enter a plain `http://`
   address that is not this machine.
+
+## End-to-end encryption
+
+A vault can be created end-to-end encrypted. Everything is then encrypted on
+the device before it is sent and decrypted only on your devices. The server,
+its disk and its backups hold nothing readable.
+
+**Using it**
+
+- Turn it on when creating the vault and choose a passphrase of at least 12
+  characters. Do not reuse the account password: that one is sent to the
+  server when you sign in, the passphrase never is.
+- Every further device asks for the passphrase once, then keeps the vault key
+  in Obsidian's secret storage (in the plugin's `data.json` on Obsidian
+  versions before 1.11.4).
+- **There is no reset.** Devices that are already connected keep working
+  without the passphrase, and your files stay readable on them. But if the
+  passphrase is lost, no new device can be added, and if all devices are lost
+  too, what is on the server cannot be read by anyone.
+
+**Vaults that already exist**
+
+Updating the server and plugin changes nothing about existing vaults. They
+stay as they are, keep syncing, and are not encrypted. The update adds two
+empty columns and one table to the database and touches no stored file.
+Encryption cannot be switched on for a vault in place. To encrypt an existing
+vault, move it into a new one:
+
+1. Update the server, then the plugin on every device, and let them all finish
+   syncing.
+2. On one device, choose **Create a new vault…**, turn on encryption and
+   create it. The device uploads its files again, encrypted.
+3. On every other device, pick the new vault from the list and enter the
+   passphrase. Files that are already there are recognized, not transferred
+   again.
+4. When all devices are on the new vault, delete the old one, which still
+   holds the readable copy: `vault-sync vault list`, then
+   `vault-sync vault delete <vault-id> --yes`. Remember that older server
+   backups still contain it.
+
+The version history of the old vault does not move over.
+
+**What the server can and cannot see**
+
+| Hidden from the server | Visible to the server |
+| --- | --- |
+| File content | Number of files, and roughly how large each is |
+| File and folder names, folder structure | When and by which device a file was changed, and its modification time |
+| The passphrase and the vault key | Which files, or parts of files, are identical to each other |
+
+A server that has been taken over can still delete your files, withhold
+changes, or hand a device an older version of a file or another file of the
+same vault in its place. It cannot read your files or make up content: a
+device only accepts what was encrypted with the vault key.
+
+**How it works**
+
+- The vault key is 256 random bits, generated on the device that creates the
+  vault. The server stores it only wrapped (AES-256-GCM) with a key derived
+  from your passphrase (PBKDF2-HMAC-SHA256, 600,000 iterations, random salt).
+  Because that is what an attacker with the server's data would try to guess
+  against, the strength of the passphrase matters.
+- Separate keys for content and for paths are derived from the vault key with
+  HKDF-SHA256.
+- A file is cut into chunks, each encrypted with AES-256-GCM. An HMAC-SHA256
+  over the whole file detects chunks that were reordered, removed or taken
+  from another file.
+- A path is encrypted as a whole, also with AES-256-GCM, into one opaque name.
+- Encryption is deterministic: the nonce is derived from the data with a
+  secret key. The same content therefore always produces the same ciphertext.
+  That is what makes it possible to recognize unchanged files, to move files
+  without uploading them again, and to transfer only the changed chunks of a
+  file. The price is the last row of the table above.
+- Only Web Crypto is used, the implementation built into Obsidian on desktop
+  and mobile. The code is in `packages/plugin/src/sync/crypto.ts`.
+- The server refuses any request to an encrypted vault that does not name the
+  vault's key. A device with an outdated plugin, which knows nothing about
+  encryption, can therefore not upload readable files into it by accident.
 
 ## Server configuration
 
@@ -199,18 +287,32 @@ Each vault has a sequence number that increases with every accepted change.
 
 - `GET /api/vaults/:id/changes?since=<n>`: everything newer than the device's cursor.
 - `POST /api/vaults/:id/blobs/check`, `PUT`/`GET /api/vaults/:id/blobs/:sha256`: content, addressed by hash (moving a file uploads nothing).
+- `POST /api/vaults/:id/blobs/pack`, `POST /api/vaults/:id/blobs/:sha256/assemble`, `GET /api/vaults/:id/blobs/:sha256/chunks`: content stored as a sequence of chunks. A device cuts larger files (64 KiB and up) into chunks of about 20 KiB at positions that depend on the content, uploads the chunks the server lacks, and declares the file to be their concatenation. For the next version of the file only the chunks around the edit are new. Downloads work the same way in reverse; `GET …/blobs/:sha256` still returns the whole file.
 - `POST /api/vaults/:id/commit`: a batch of `put`/`delete` changes, each naming the version it is based on (`baseSeq`). Stale changes come back as `conflict` with the server's current entry.
 - `GET /api/vaults/:id/history?path=…`: stored versions of a file.
 - `WS /api/vaults/:id/events`: "this vault changed" notifications; the first message must be `{"type":"auth","token":"…"}`.
+
+A server lists what it can do beyond the base protocol under `features` in
+`GET /api/info` (`chunks`, `encryption`), so a newer plugin works with an
+older server and the other way round. In an encrypted vault every request
+carries the vault key's fingerprint in the `x-vault-key-id` header, paths are
+the encrypted names, and a `put` also carries a keyed hash of the case-folded
+real path, with which the server detects names that differ only by case.
 
 Types for all of it are in `packages/shared/src/protocol.ts`.
 
 ## Known limitations
 
-- Whole files are transferred, not differences. Fine for notes and typical
-  attachments; very large files that change often are a poor fit.
+- Only the changed chunks of a file are transferred, but files below 64 KiB
+  (most notes) always travel whole, in one request, and a change costs at
+  least one chunk (4 to 64 KiB). Files whose bytes all change when they are
+  saved (compressed or encrypted formats) gain nothing.
+- A large file that was uploaded before the server could store chunks is
+  stored in one piece. Its next change uploads it once more in full; from then
+  on only changes travel.
 - Files are held in memory while transferring, so the size limit should stay
   moderate for phones.
+- In an encrypted vault a path can be at most 740 bytes long (1024 otherwise).
 - Two files whose names differ only in upper/lower case cannot both be synced
   (they could not coexist on macOS, Windows or iOS). The second one is reported
   and skipped.

@@ -5,12 +5,15 @@ import { join } from "node:path";
 import { buildApp, type App } from "@vault-sync/server/app";
 import type { Config } from "@vault-sync/server/config";
 import { ApiClient } from "../src/sync/api.ts";
+import { plainCodec, type VaultCodec } from "../src/sync/codec.ts";
+import { createCipher, createVaultKey } from "../src/sync/crypto.ts";
 import { SyncEngine, type EngineOptions, type SyncOptions, type SyncResult } from "../src/sync/engine.ts";
 import { decodeText, encodeText } from "../src/sync/hash.ts";
 import type { FileStat, HttpFn, LocalFs, StateStore } from "../src/sync/types.ts";
 
 export const INVITE = "test-invite-code-123";
 export const PASSWORD = "correct horse battery";
+export const PASSPHRASE = "a passphrase only the devices know";
 
 export interface TestServer {
   app: App;
@@ -164,22 +167,34 @@ export interface Device {
 export interface Account {
   username: string;
   vaultId: string;
+  /** The vault key, for accounts created with `encrypted`. */
+  key: Uint8Array | null;
+  codec: VaultCodec;
   device(name: string, options?: Partial<EngineOptions>, http?: HttpFn): Promise<Device>;
 }
 
 /** Registers a user with one vault and hands out simulated devices signed in to it. */
-export async function createAccount(server: TestServer, username = "alice"): Promise<Account> {
+export async function createAccount(
+  server: TestServer,
+  username = "alice",
+  options: { encrypted?: boolean } = {},
+): Promise<Account> {
   const admin = new ApiClient(fetchHttp, () => server.url, () => adminToken);
   let adminToken: string | null = null;
   adminToken = (await admin.register(username, PASSWORD, "setup", INVITE)).token;
-  const vault = await admin.createVault("Notes");
+  // The lowest work factor the server accepts; the tests do not need to be slow.
+  const made = options.encrypted ? await createVaultKey(PASSPHRASE, 100_000) : null;
+  const vault = await admin.createVault("Notes", made?.encryption);
+  const codec = made ? await createCipher(made.key) : plainCodec;
 
   return {
     username,
     vaultId: vault.id,
+    key: made?.key ?? null,
+    codec,
     async device(name, options = {}, http = fetchHttp) {
       const session = await admin.login(username, PASSWORD, name);
-      const api = new ApiClient(http, () => server.url, () => session.token);
+      const api = new ApiClient(http, () => server.url, () => session.token, () => codec.keyId);
       const fs = new MemoryFs();
       const store = new MemoryStore();
       const engine = new SyncEngine({
@@ -189,6 +204,8 @@ export async function createAccount(server: TestServer, username = "alice"): Pro
         vaultId: vault.id,
         deviceName: name,
         maxFileSize: 1024 * 1024,
+        codec,
+        chunks: true,
         now: () => new Date(2026, 0, 2, 3, 4, 5).getTime(),
         ...options,
       });

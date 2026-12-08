@@ -73,6 +73,27 @@ const MIGRATIONS: string[] = [
   CREATE INDEX versions_path ON versions(vault_id, path, seq);
   CREATE INDEX versions_hash ON versions(vault_id, hash);
   `,
+  `
+  -- End-to-end encrypted vaults: what devices need to unlock the vault with
+  -- its passphrase (JSON, opaque to the server) and the key's fingerprint.
+  -- Both stay NULL for plain vaults.
+  ALTER TABLE vaults ADD COLUMN encryption TEXT;
+  ALTER TABLE vaults ADD COLUMN key_id TEXT;
+
+  -- Content stored in chunks: the blob has no file of its own, it is the
+  -- concatenation of the listed chunk blobs. "chunks" is their number, 0 for
+  -- content stored whole.
+  ALTER TABLE blobs ADD COLUMN chunks INTEGER NOT NULL DEFAULT 0;
+  CREATE TABLE blob_chunks (
+    vault_id TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    idx INTEGER NOT NULL,
+    chunk_hash TEXT NOT NULL,
+    PRIMARY KEY (vault_id, hash, idx),
+    FOREIGN KEY (vault_id, hash) REFERENCES blobs(vault_id, hash) ON DELETE CASCADE
+  ) STRICT, WITHOUT ROWID;
+  CREATE INDEX blob_chunks_chunk ON blob_chunks(vault_id, chunk_hash);
+  `,
 ];
 
 export interface UserRow {
@@ -97,6 +118,16 @@ export interface VaultRow {
   name: string;
   seq: number;
   created_at: number;
+  encryption: string | null;
+  key_id: string | null;
+}
+
+export interface BlobRow {
+  vault_id: string;
+  hash: string;
+  size: number;
+  created_at: number;
+  chunks: number;
 }
 
 export interface FileRow {

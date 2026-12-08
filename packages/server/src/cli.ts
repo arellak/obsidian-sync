@@ -154,12 +154,13 @@ export async function runCli(argv: string[]): Promise<void> {
         const rows = db.all<VaultRow & { username: string; files: number; bytes: number }>(
           `SELECT v.*, u.username,
                   (SELECT COUNT(*) FROM files f WHERE f.vault_id = v.id AND f.deleted = 0) AS files,
-                  (SELECT COALESCE(SUM(b.size), 0) FROM blobs b WHERE b.vault_id = v.id) AS bytes
+                  (SELECT COALESCE(SUM(b.size), 0) FROM blobs b WHERE b.vault_id = v.id AND b.chunks = 0) AS bytes
            FROM vaults v JOIN users u ON u.id = v.user_id ORDER BY u.username, v.name`,
         );
         if (rows.length === 0) console.log("No vaults yet.");
         for (const row of rows) {
-          console.log(`${row.id}\t${row.username}\t${row.name}\t${row.files} file(s)\t${formatBytes(row.bytes)} stored`);
+          const kind = row.key_id ? "\tend-to-end encrypted" : "";
+          console.log(`${row.id}\t${row.username}\t${row.name}\t${row.files} file(s)\t${formatBytes(row.bytes)} stored${kind}`);
         }
         break;
       }

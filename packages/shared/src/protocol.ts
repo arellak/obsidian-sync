@@ -17,6 +17,30 @@ export const HASH_PATTERN = /^[0-9a-f]{64}$/;
 export const MAX_COMMIT_CHANGES = 500;
 export const MAX_BLOB_CHECK = 1000;
 export const MAX_CHANGES_PAGE = 1000;
+/** A file's content can be stored as at most this many chunks; larger files are stored whole. */
+export const MAX_BLOB_CHUNKS = 20_000;
+/** Largest body of one chunk upload (`POST .../blobs/pack`). */
+export const MAX_PACK_BYTES = 16 * 1024 * 1024;
+
+/**
+ * Sent with every request to an end-to-end encrypted vault, and never to a
+ * plain one. The server refuses requests where it does not match the vault,
+ * so a device that does not know about the encryption (or holds another key)
+ * cannot mix unencrypted or unreadable data into the vault.
+ */
+export const KEY_ID_HEADER = "x-vault-key-id";
+export const KEY_ID_PATTERN = /^[0-9a-f]{32}$/;
+/** Unpadded base64url, the encoding of all binary values in JSON bodies. */
+export const BASE64URL_PATTERN = /^[A-Za-z0-9_-]+$/;
+export const MIN_KDF_ITERATIONS = 100_000;
+
+/**
+ * Optional abilities on top of the base protocol. Servers that predate them
+ * send no list; clients then simply do not use them.
+ *  - "chunks": content can be stored in chunks, so only changed parts of a file travel
+ *  - "encryption": vaults can be end-to-end encrypted
+ */
+export type ServerFeature = "chunks" | "encryption";
 
 export interface ApiErrorBody {
   error: {
@@ -33,6 +57,7 @@ export interface ServerInfo {
   /** "invite": accounts can be created with an invite code. "closed": only by the server admin. */
   registration: "invite" | "closed";
   maxFileSize: number;
+  features?: ServerFeature[];
 }
 
 export interface UserInfo {
@@ -75,6 +100,21 @@ export interface ChangePasswordRequest {
   newPassword: string;
 }
 
+/**
+ * What a device needs to unlock an end-to-end encrypted vault with its
+ * passphrase. Stored by the server but useless to it: the vault key inside
+ * `wrappedKey` is encrypted with a key derived from the passphrase, which the
+ * server never sees. Binary values are unpadded base64url.
+ */
+export interface VaultEncryption {
+  version: 1;
+  kdf: { name: "PBKDF2-SHA256"; iterations: number; salt: string };
+  /** The random vault key, encrypted (AES-256-GCM) with the passphrase-derived key. */
+  wrappedKey: string;
+  /** Public fingerprint of the vault key; see `KEY_ID_HEADER`. */
+  keyId: string;
+}
+
 export interface VaultInfo {
   id: string;
   name: string;
@@ -82,6 +122,13 @@ export interface VaultInfo {
   seq: number;
   fileCount: number;
   totalSize: number;
+  /** Set for end-to-end encrypted vaults. Fixed when the vault is created. */
+  encryption?: VaultEncryption | null;
+}
+
+export interface CreateVaultRequest {
+  name: string;
+  encryption?: VaultEncryption;
 }
 
 /** Server's current state of one path. A deleted path keeps a tombstone entry. */
@@ -108,7 +155,19 @@ export interface ChangesResponse {
 }
 
 export type ChangeRequest =
-  | { op: "put"; path: string; hash: string; mtime: number; baseSeq: number }
+  | {
+      op: "put";
+      path: string;
+      hash: string;
+      mtime: number;
+      baseSeq: number;
+      /**
+       * Encrypted vaults only, and required there: a keyed hash of the
+       * case-folded real path. The server cannot fold the case of an encrypted
+       * path itself, so it uses this to detect names that differ only by case.
+       */
+      pathKey?: string;
+    }
   | { op: "delete"; path: string; baseSeq: number };
 
 export type ChangeResult =
@@ -135,6 +194,34 @@ export interface BlobCheckRequest {
 
 export interface BlobCheckResponse {
   missing: string[];
+}
+
+export interface BlobChunk {
+  hash: string;
+  size: number;
+}
+
+/**
+ * Declares that the content `hash` is the concatenation of these chunks, each
+ * of which is content the vault already stores under its own hash.
+ */
+export interface AssembleRequest {
+  chunks: string[];
+}
+
+export type AssembleResponse =
+  | { status: "ok"; size: number }
+  /** These chunks have to be uploaded first. */
+  | { status: "missing"; missing: string[] };
+
+/** The chunks a content is stored as, in order. Empty when it is stored whole. */
+export interface BlobChunksResponse {
+  chunks: BlobChunk[];
+}
+
+/** What the server stored from one pack upload, in the order sent. */
+export interface PackResponse {
+  chunks: BlobChunk[];
 }
 
 export interface FileVersion {

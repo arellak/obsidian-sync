@@ -1,9 +1,8 @@
 import { Modal, Notice, Setting, type App, type ButtonComponent } from "obsidian";
-import type { FileVersion } from "@vault-sync/shared";
+import type { FileVersion, VaultInfo } from "@vault-sync/shared";
 import type VaultSyncPlugin from "./main.ts";
 import { defaultDeviceName, formatBytes, formatTime } from "./settings.ts";
 import { isInsecureUrl, normalizeServerUrl } from "./sync/api.ts";
-import { sha256Hex } from "./sync/hash.ts";
 
 export interface LoginInput {
   serverUrl: string;
@@ -187,6 +186,84 @@ export class LoginModal extends Modal {
   }
 }
 
+/** Asks for the passphrase of an end-to-end encrypted vault and links this device to it. */
+export class PassphraseModal extends Modal {
+  private readonly plugin: VaultSyncPlugin;
+  private readonly vault: VaultInfo;
+  private readonly onDone: () => void;
+  private passphrase = "";
+  private busy = false;
+
+  constructor(app: App, plugin: VaultSyncPlugin, vault: VaultInfo, onDone: () => void) {
+    super(app);
+    this.plugin = plugin;
+    this.vault = vault;
+    this.onDone = onDone;
+  }
+
+  override onOpen(): void {
+    const { contentEl } = this;
+    this.setTitle(`Unlock "${this.vault.name}"`);
+    contentEl.createEl("p", {
+      text:
+        "This vault is end-to-end encrypted. Enter the passphrase that was chosen when it was created. " +
+        "It is needed once on this device and is never sent to the server.",
+    });
+
+    const errorEl = contentEl.createDiv({ cls: "vault-sync-error" });
+    errorEl.hide();
+    let submitButton: ButtonComponent | null = null;
+    const submit = async () => {
+      if (this.busy) return;
+      if (!this.passphrase) {
+        errorEl.setText("Enter the passphrase.");
+        errorEl.show();
+        return;
+      }
+      this.busy = true;
+      submitButton?.setDisabled(true).setButtonText("Unlocking…");
+      try {
+        await this.plugin.openVault(this.vault, this.passphrase);
+        this.close();
+        this.onDone();
+      } catch (err) {
+        errorEl.setText(errorText(err));
+        errorEl.show();
+        submitButton?.setDisabled(false).setButtonText("Unlock");
+      } finally {
+        this.busy = false;
+      }
+    };
+
+    new Setting(contentEl).setName("Passphrase").addText((text) => {
+      text.inputEl.type = "password";
+      text.inputEl.autocomplete = "off";
+      text.onChange((value) => {
+        this.passphrase = value;
+      });
+      text.inputEl.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") void submit();
+      });
+    });
+    contentEl.appendChild(errorEl);
+
+    new Setting(contentEl)
+      .addButton((button) => button.setButtonText("Cancel").onClick(() => this.close()))
+      .addButton((button) => {
+        submitButton = button;
+        button
+          .setButtonText("Unlock")
+          .setCta()
+          .onClick(() => void submit());
+      });
+  }
+
+  override onClose(): void {
+    this.passphrase = "";
+    this.contentEl.empty();
+  }
+}
+
 /** A yes/no question for actions that deserve a second look. */
 export class ConfirmModal extends Modal {
   private readonly options: { title: string; message: string; confirm: string; danger?: boolean };
@@ -349,7 +426,7 @@ export class HistoryModal extends Modal {
     const { contentEl, plugin } = this;
     let versions: FileVersion[];
     try {
-      versions = (await plugin.api.history(plugin.data.vaultId, this.path.normalize("NFC"))).versions;
+      versions = await plugin.fileHistory(this.path);
     } catch (err) {
       contentEl.empty();
       contentEl.createEl("p", { cls: "vault-sync-error", text: `Could not load the history: ${errorText(err)}` });
@@ -393,8 +470,7 @@ export class HistoryModal extends Modal {
 
   private async restore(hash: string): Promise<void> {
     const { plugin } = this;
-    const data = await plugin.api.downloadBlob(plugin.data.vaultId, hash);
-    if ((await sha256Hex(data)) !== hash) throw new Error("the download failed its integrity check");
+    const data = await plugin.fetchVersion(hash);
     // Written like a normal edit: the next sync uploads it as the newest version.
     const file = this.app.vault.getFileByPath(this.path);
     if (file) await this.app.vault.modifyBinary(file, data);

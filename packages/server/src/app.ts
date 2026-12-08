@@ -91,6 +91,7 @@ export async function buildApp(config: Config): Promise<App> {
     protocol: PROTOCOL_VERSION,
     registration: config.inviteCode ? "invite" : "closed",
     maxFileSize: config.maxFileSize,
+    features: ["chunks", "encryption"],
   }));
 
   registerPublicAuthRoutes(app, ctx);

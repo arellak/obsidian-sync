@@ -1,7 +1,7 @@
 const HEX = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
 
 /** SHA-256 as lowercase hex. Uses Web Crypto, available in Obsidian (desktop and mobile) and Node. */
-export async function sha256Hex(data: ArrayBuffer): Promise<string> {
+export async function sha256Hex(data: ArrayBuffer | Uint8Array<ArrayBuffer>): Promise<string> {
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
   let out = "";
   for (let i = 0; i < digest.length; i++) out += HEX[digest[i]!];

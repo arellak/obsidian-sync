@@ -1,16 +1,22 @@
 import {
+  KEY_ID_HEADER,
   PROTOCOL_VERSION,
   SERVER_NAME,
   type ApiErrorBody,
+  type AssembleResponse,
   type BlobCheckResponse,
+  type BlobChunk,
+  type BlobChunksResponse,
   type ChangeRequest,
   type ChangesResponse,
   type CommitResponse,
   type DeviceInfo,
   type HistoryResponse,
   type MeResponse,
+  type PackResponse,
   type ServerInfo,
   type SessionResponse,
+  type VaultEncryption,
   type VaultInfo,
 } from "@vault-sync/shared";
 import type { HttpFn } from "./types.ts";
@@ -75,18 +81,30 @@ export class ApiClient {
   private readonly http: HttpFn;
   private readonly getBaseUrl: () => string;
   private readonly getToken: () => string | null;
+  private readonly getKeyId: (vaultId: string) => string | null;
 
-  constructor(http: HttpFn, getBaseUrl: () => string, getToken: () => string | null) {
+  /**
+   * `getKeyId` names the key of an end-to-end encrypted vault (null for plain
+   * vaults). It accompanies every request about that vault's files, and the
+   * server refuses the request if it does not fit the vault.
+   */
+  constructor(
+    http: HttpFn,
+    getBaseUrl: () => string,
+    getToken: () => string | null,
+    getKeyId: (vaultId: string) => string | null = () => null,
+  ) {
     this.http = http;
     this.getBaseUrl = getBaseUrl;
     this.getToken = getToken;
+    this.getKeyId = getKeyId;
   }
 
   private async send(
     method: string,
     path: string,
     body?: unknown,
-    options: { auth?: boolean; binary?: boolean } = {},
+    options: { auth?: boolean; vault?: string } = {},
   ): Promise<ArrayBuffer> {
     const base = this.getBaseUrl();
     if (!base) throw new NetworkError("No server address configured");
@@ -96,6 +114,8 @@ export class ApiClient {
       if (!token) throw new ApiError(401, "unauthorized", "Not signed in");
       headers.authorization = `Bearer ${token}`;
     }
+    const keyId = options.vault ? this.getKeyId(options.vault) : null;
+    if (keyId) headers[KEY_ID_HEADER] = keyId;
     let payload: string | ArrayBuffer | undefined;
     if (body instanceof ArrayBuffer) {
       headers["content-type"] = "application/octet-stream";
@@ -126,7 +146,7 @@ export class ApiClient {
     throw new ApiError(response.status, code, message);
   }
 
-  private async json<T>(method: string, path: string, body?: unknown, options?: { auth?: boolean }): Promise<T> {
+  private async json<T>(method: string, path: string, body?: unknown, options?: { auth?: boolean; vault?: string }): Promise<T> {
     const data = await this.send(method, path, body, options);
     try {
       return JSON.parse(new TextDecoder().decode(data)) as T;
@@ -179,32 +199,60 @@ export class ApiClient {
     return (await this.json<{ vaults: VaultInfo[] }>("GET", "/api/vaults")).vaults;
   }
 
-  createVault(name: string): Promise<VaultInfo> {
-    return this.json("POST", "/api/vaults", { name });
+  /** With `encryption`, the vault is end-to-end encrypted from the start. That cannot be changed later. */
+  createVault(name: string, encryption?: VaultEncryption): Promise<VaultInfo> {
+    return this.json("POST", "/api/vaults", encryption ? { name, encryption } : { name });
   }
 
   changes(vaultId: string, since: number): Promise<ChangesResponse> {
-    return this.json("GET", `/api/vaults/${vaultId}/changes?since=${since}`);
+    return this.json("GET", `/api/vaults/${vaultId}/changes?since=${since}`, undefined, { vault: vaultId });
   }
 
   async checkBlobs(vaultId: string, hashes: string[]): Promise<Set<string>> {
-    const reply = await this.json<BlobCheckResponse>("POST", `/api/vaults/${vaultId}/blobs/check`, { hashes });
+    const reply = await this.json<BlobCheckResponse>("POST", `/api/vaults/${vaultId}/blobs/check`, { hashes }, { vault: vaultId });
     return new Set(reply.missing);
   }
 
   async uploadBlob(vaultId: string, hash: string, data: ArrayBuffer): Promise<void> {
-    await this.send("PUT", `/api/vaults/${vaultId}/blobs/${hash}`, data);
+    await this.send("PUT", `/api/vaults/${vaultId}/blobs/${hash}`, data, { vault: vaultId });
   }
 
   downloadBlob(vaultId: string, hash: string): Promise<ArrayBuffer> {
-    return this.send("GET", `/api/vaults/${vaultId}/blobs/${hash}`);
+    return this.send("GET", `/api/vaults/${vaultId}/blobs/${hash}`, undefined, { vault: vaultId });
+  }
+
+  /** The chunks a content is stored as. Empty when the server keeps it in one piece. */
+  async blobChunks(vaultId: string, hash: string): Promise<BlobChunk[]> {
+    const reply = await this.json<BlobChunksResponse>("GET", `/api/vaults/${vaultId}/blobs/${hash}/chunks`, undefined, {
+      vault: vaultId,
+    });
+    return reply.chunks;
+  }
+
+  /** Uploads several chunks in one request. Returns what the server stored, in the same order. */
+  async uploadPack(vaultId: string, chunks: Uint8Array[]): Promise<BlobChunk[]> {
+    const pack = new Uint8Array(chunks.reduce((sum, chunk) => sum + 4 + chunk.length, 0));
+    const view = new DataView(pack.buffer);
+    let offset = 0;
+    for (const chunk of chunks) {
+      view.setUint32(offset, chunk.length);
+      pack.set(chunk, offset + 4);
+      offset += 4 + chunk.length;
+    }
+    const reply = await this.json<PackResponse>("POST", `/api/vaults/${vaultId}/blobs/pack`, pack.buffer, { vault: vaultId });
+    return reply.chunks;
+  }
+
+  /** Declares the content `hash` to be these chunks, one after the other. */
+  assemble(vaultId: string, hash: string, chunks: string[]): Promise<AssembleResponse> {
+    return this.json("POST", `/api/vaults/${vaultId}/blobs/${hash}/assemble`, { chunks }, { vault: vaultId });
   }
 
   commit(vaultId: string, changes: ChangeRequest[]): Promise<CommitResponse> {
-    return this.json("POST", `/api/vaults/${vaultId}/commit`, { changes });
+    return this.json("POST", `/api/vaults/${vaultId}/commit`, { changes }, { vault: vaultId });
   }
 
   history(vaultId: string, path: string): Promise<HistoryResponse> {
-    return this.json("GET", `/api/vaults/${vaultId}/history?path=${encodeURIComponent(path)}`);
+    return this.json("GET", `/api/vaults/${vaultId}/history?path=${encodeURIComponent(path)}`, undefined, { vault: vaultId });
   }
 }
