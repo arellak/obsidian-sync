@@ -1,0 +1,44 @@
+.vault-sync-status {
+  cursor: pointer;
+}
+
+.vault-sync-status.vault-sync-problem {
+  color: var(--text-warning);
+}
+
+.vault-sync-warning,
+.vault-sync-error {
+  margin: var(--size-4-2) 0;
+  padding: var(--size-4-2) var(--size-4-3);
+  border-radius: var(--radius-s);
+  font-size: var(--font-ui-small);
+}
+
+.vault-sync-warning {
+  color: var(--text-warning);
+  background-color: rgba(var(--color-orange-rgb), 0.1);
+}
+
+.vault-sync-error {
+  color: var(--text-error);
+  background-color: rgba(var(--color-red-rgb), 0.1);
+}
+
+.vault-sync-muted {
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}
+
+.vault-sync-list {
+  max-height: 16em;
+  overflow-y: auto;
+  padding-inline-start: var(--size-4-6);
+  font-size: var(--font-ui-small);
+  overflow-wrap: anywhere;
+}
+
+textarea.vault-sync-patterns {
+  width: 16em;
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-small);
+}

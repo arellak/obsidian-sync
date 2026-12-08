@@ -1,0 +1,9 @@
+{
+  "id": "selfhosted-vault-sync",
+  "name": "Self-hosted Vault Sync",
+  "version": "0.1.0",
+  "minAppVersion": "1.7.2",
+  "description": "Sync this vault across your devices through your own server, with per-device sign-in, conflict merging and version history.",
+  "author": "arellak",
+  "isDesktopOnly": false
+}

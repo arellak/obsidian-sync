@@ -1,0 +1,26 @@
+# Dependencies and build output
+node_modules/
+dist/
+packages/plugin/main.js
+
+# Server data: database, uploaded vault contents
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Configuration that may hold secrets (the invite code); .env.example is the template
+.env
+.env.*
+!.env.example
+
+# Plugin state that identifies a device, in case the plugin folder is ever copied here
+data.json
+sync-state.json
+
+# Keys and certificates
+*.pem
+*.key
+
+*.log
+.DS_Store

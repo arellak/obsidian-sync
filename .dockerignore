@@ -1,0 +1,6 @@
+**/node_modules
+**/dist
+**/data
+**/.env
+.git
+packages/plugin/main.js

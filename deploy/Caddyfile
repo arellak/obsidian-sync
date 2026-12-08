@@ -1,0 +1,5 @@
+# Caddy obtains and renews the TLS certificate for {$DOMAIN} on its own.
+# The domain must point at this machine and ports 80 and 443 must be reachable.
+{$DOMAIN} {
+	reverse_proxy server:8787
+}

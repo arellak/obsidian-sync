@@ -1,0 +1,50 @@
+# Sync server, optionally with Caddy in front for automatic HTTPS.
+#
+#   Server only (you bring your own reverse proxy / tunnel / VPN):
+#     docker compose up -d
+#
+#   Server + HTTPS on a public domain:
+#     DOMAIN=sync.example.com docker compose --profile tls up -d
+#
+# Create your account afterwards:
+#     docker compose exec server vault-sync user add <username>
+
+services:
+  server:
+    build: .
+    restart: unless-stopped
+    environment:
+      # Leave empty to keep sign-up closed (accounts are then created with the CLI).
+      INVITE_CODE: ${INVITE_CODE:-}
+      MAX_FILE_SIZE_MB: ${MAX_FILE_SIZE_MB:-100}
+      MAX_USER_STORAGE_MB: ${MAX_USER_STORAGE_MB:-0}
+      HISTORY_RETENTION_DAYS: ${HISTORY_RETENTION_DAYS:-30}
+      # The server sits behind a proxy here; trust its X-Forwarded-For header.
+      TRUST_PROXY: "true"
+    volumes:
+      - vault-sync-data:/data
+    ports:
+      # Only reachable from this machine. Remove "127.0.0.1:" to expose it on
+      # your network directly (plain http: do that only on a trusted network).
+      - "127.0.0.1:8787:8787"
+
+  caddy:
+    image: caddy:2
+    profiles: ["tls"]
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - server
+
+volumes:
+  vault-sync-data:
+  caddy-data:
+  caddy-config:

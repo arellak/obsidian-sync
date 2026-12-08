@@ -1,0 +1,20 @@
+{
+  "name": "@vault-sync/plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node esbuild.config.mjs production",
+    "dev": "node esbuild.config.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "install-plugin": "node scripts/install.mjs"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@vault-sync/server": "workspace:*",
+    "@vault-sync/shared": "workspace:*",
+    "node-diff3": "^4.0.0",
+    "obsidian": "^1.16.0"
+  }
+}
